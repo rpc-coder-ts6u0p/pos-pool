@@ -33,8 +33,8 @@ contract PoSPool is PoolContext, Ownable, Initializable {
   bool public _poolRegisted;
   // ratio shared by user: 1-10000
   uint256 public poolUserShareRatio = 9000; 
-  // lock period: 7 days + half hour
-  uint256 public _poolLockPeriod = ONE_DAY_BLOCK_COUNT * 7 + 3600; 
+  // lock period: 13 days + half hour
+  uint256 public _poolLockPeriod = ONE_DAY_BLOCK_COUNT * 13 + 3600; 
 
   // ======================== Struct definitions =========================
 
@@ -91,6 +91,11 @@ contract PoSPool is PoolContext, Ownable, Initializable {
 
   // Free fee whitelist
   EnumerableSet.AddressSet private feeFreeWhiteList;
+
+  // unlock period: 1 days + half hour
+  uint256 public _poolUnlockPeriod = ONE_DAY_BLOCK_COUNT + 3600; 
+
+  string public constant VERSION = "1.2.0";
 
   // ======================== Modifiers =========================
   modifier onlyRegisted() {
@@ -189,7 +194,8 @@ contract PoSPool is PoolContext, Ownable, Initializable {
     ONE_DAY_BLOCK_COUNT = 2 * 3600 * 24;
     ONE_YEAR_BLOCK_COUNT = ONE_DAY_BLOCK_COUNT * 365;
     poolUserShareRatio = 9000;
-    _poolLockPeriod = ONE_DAY_BLOCK_COUNT * 7 + 3600;
+    _poolLockPeriod = ONE_DAY_BLOCK_COUNT * 13 + 3600;
+    _poolUnlockPeriod = ONE_DAY_BLOCK_COUNT * 1 + 3600;
   }
   
   ///
@@ -277,7 +283,7 @@ contract PoSPool is PoolContext, Ownable, Initializable {
     // update user interest
     _updateUserInterest(msg.sender);
     //
-    userOutqueues[msg.sender].enqueue(VotePowerQueue.QueueNode(votePower, _blockNumber() + _poolLockPeriod));
+    userOutqueues[msg.sender].enqueue(VotePowerQueue.QueueNode(votePower, _blockNumber() + _poolUnlockPeriod));
     userSummaries[msg.sender].unlocked += userOutqueues[msg.sender].collectEndedVotes();
     userSummaries[msg.sender].available -= votePower;
     userSummaries[msg.sender].locked -= votePower;
@@ -445,6 +451,14 @@ contract PoSPool is PoolContext, Ownable, Initializable {
     return _userShareRatio(msg.sender);
   }
 
+  function poolShot() public view returns (PoolShot memory) {
+    return lastPoolShot;
+  }
+
+  function userShot(address _user) public view returns (UserShot memory) {
+    return lastUserShots[_user];
+  }
+
   // ======================== admin methods =====================
 
   ///
@@ -465,6 +479,10 @@ contract PoSPool is PoolContext, Ownable, Initializable {
   ///
   function setLockPeriod(uint64 period) public onlyOwner {
     _poolLockPeriod = period;
+  }
+
+  function setUnlockPeriod(uint64 period) public onlyOwner {
+    _poolUnlockPeriod = period;
   }
 
   function addToFeeFreeWhiteList(address _freeAddress) public onlyOwner returns (bool) {
@@ -491,9 +509,9 @@ contract PoSPool is PoolContext, Ownable, Initializable {
   function _withdrawPoolProfit(uint256 amount) public onlyOwner {
     require(_poolSummary.interest > amount, "Not enough interest");
     require(_selfBalance() > amount, "Balance not enough");
+    _poolSummary.interest = _poolSummary.interest.sub(amount);
     address payable receiver = payable(msg.sender);
     receiver.transfer(amount);
-    _poolSummary.interest = _poolSummary.interest.sub(amount);
     _updatePoolShot();
   }
 
@@ -527,16 +545,70 @@ contract PoSPool is PoolContext, Ownable, Initializable {
     _updateAPY();
 
     uint256 end = offset + limit;
-    if (end > len) {
-      end = len;
-    }
+    if (end > len) end = len;
     for (uint256 i = offset; i < end; i++) {
       _retireUserStake(stakers.at(i), endBlockNumber);
     }
 
     _updatePoolShot();
   }
-  
+
+  function decreaseStakeByAdmin(address sender, uint64 votePower) public virtual onlyOwner {
+    userSummaries[sender].locked += userInqueues[sender].collectEndedVotes();
+    require(userSummaries[sender].locked >= votePower, "Locked is not enough");
+    _posRegisterRetire(votePower);
+    emit DecreasePoSStake(sender, votePower);
+
+    _updateAccRewardPerCfx();
+    _updateAPY();
+
+    // update user interest
+    _updateUserInterest(sender);
+    //
+    userOutqueues[sender].enqueue(VotePowerQueue.QueueNode(votePower, _blockNumber() + _poolUnlockPeriod));
+    userSummaries[sender].unlocked += userOutqueues[sender].collectEndedVotes();
+    userSummaries[sender].available -= votePower;
+    userSummaries[sender].locked -= votePower;
+    _updateUserShot(sender);
+
+    //
+    _poolSummary.available -= votePower;
+    _updatePoolShot();
+  }
+
+  // restake user unlocked votes
+  function increaseStakeByAdmin(address sender, uint64 votePower) public virtual onlyOwner {
+    require(votePower > 0, "Minimal votePower is 1");
+    userSummaries[sender].unlocked += userOutqueues[sender].collectEndedVotes();
+    require(userSummaries[sender].unlocked >= votePower, "Unlocked is not enough");
+
+    userSummaries[sender].unlocked -= votePower;
+
+    _posRegisterIncreaseStake(votePower);
+    emit IncreasePoSStake(sender, votePower);
+
+    _updateAccRewardPerCfx();
+    _updateAPY();
+    
+    // update user interest
+    _updateUserInterest(sender);
+    // put stake info in queue
+    userInqueues[sender].enqueue(VotePowerQueue.QueueNode(votePower, _blockNumber() + _poolLockPeriod));
+    userSummaries[sender].locked += userInqueues[sender].collectEndedVotes();
+    userSummaries[sender].available += votePower;
+    _updateUserShot(sender);
+
+    stakers.add(sender);
+
+    //
+    _poolSummary.available += votePower;
+    _updatePoolShot();
+  }
+
+  function setPoolRegisted(bool _registed) public onlyOwner {
+    _poolRegisted = _registed;
+  }
+
   // TODO REMOVE used for mocking reward
   // receive() external payable {}
 
